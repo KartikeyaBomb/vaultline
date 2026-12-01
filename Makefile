@@ -3,7 +3,7 @@ COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)
 STATICCHECK := honnef.co/go/tools/cmd/staticcheck@latest
 
-.PHONY: all build test race lint fmt tidy proto clean
+.PHONY: all build test race lint fmt tidy proto proto-lint tools clean
 
 all: lint test build
 
@@ -27,9 +27,21 @@ fmt:
 tidy:
 	go mod tidy
 
-# Protobuf generation arrives with the first .proto file (F3).
-proto:
-	@if [ -d proto ]; then buf generate; else echo "no proto/ yet"; fi
+# Generated code in gen/ is checked in, so building and CI don't need these
+# tools. Run `make tools` once, then `make proto` after editing proto/.
+BUF_VERSION           := v1.75.0
+PROTOC_GEN_GO_VERSION := v1.36.12
+GOBIN                 := $(shell go env GOPATH)/bin
+
+tools:
+	go install github.com/bufbuild/buf/cmd/buf@$(BUF_VERSION)
+	go install google.golang.org/protobuf/cmd/protoc-gen-go@$(PROTOC_GEN_GO_VERSION)
+
+proto: proto-lint
+	PATH="$(GOBIN):$$PATH" buf generate
+
+proto-lint:
+	PATH="$(GOBIN):$$PATH" buf lint
 
 clean:
 	go clean

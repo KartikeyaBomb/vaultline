@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package vaultline.v1;
+
+option go_package = "github.com/KartikeyaBomb/vaultline/gen/vaultline/v1;vaultlinev1";
+
+// TreeNode is one directory. It is stored as a chunk, and its chunk ID (the
+// BLAKE3 hash of its encoded bytes) identifies it.
+//
+// Entries are sorted by name (bytewise) with no duplicates, so the same
+// directory contents always encode to the same bytes and the same ID.
+// Unchanged subtrees therefore dedup between snapshots.
+message TreeNode {
+  repeated Entry entries = 1;
+}
+
+// EntryType is the kind of filesystem object an Entry describes.
+enum EntryType {
+  ENTRY_TYPE_UNSPECIFIED = 0;
+  ENTRY_TYPE_FILE = 1;
+  ENTRY_TYPE_DIR = 2;
+  ENTRY_TYPE_SYMLINK = 3;
+}
+
+// Entry is one item in a directory.
+message Entry {
+  // name is the file name, with no path separators. It is bytes rather than
+  // string because file names on Linux need not be valid UTF-8.
+  bytes name = 1;
+  EntryType type = 2;
+  // mode holds the Unix permission bits, including setuid, setgid and sticky
+  // (st_mode & 07777). Always 0 for symlinks.
+  uint32 mode = 3;
+  // size is the file length in bytes. 0 for directories and symlinks.
+  uint64 size = 4;
+  // mtime_ns is the modification time in nanoseconds since the Unix epoch.
+  int64 mtime_ns = 5;
+
+  // chunks lists a file's data in order. Empty for empty files.
+  repeated ChunkRef chunks = 6;
+  // subtree is the chunk ID of a directory's TreeNode.
+  bytes subtree = 7;
+  // symlink_target is the target of a symlink, stored as-is.
+  bytes symlink_target = 8;
+}
+
+// ChunkRef is one chunk of a file.
+message ChunkRef {
+  // id is the 32-byte BLAKE3 hash of the chunk's plaintext.
+  bytes id = 1;
+  // size is the chunk's plaintext length, so restore can compute each
+  // chunk's file offset without fetching the chunks before it.
+  uint32 size = 2;
+}

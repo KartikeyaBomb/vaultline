@@ -35,7 +35,13 @@ func newRootCmd() *cobra.Command {
 	f.StringVar(&a.logLevel, "log-level", "", "log level: debug, info, warn, error (overrides config)")
 	f.StringVar(&a.dataDir, "data-dir", "", "data directory (overrides config)")
 
-	root.AddCommand(newVersionCmd(), newDebugCmd(a))
+	root.AddCommand(
+		newBackupCmd(a),
+		newRestoreCmd(a),
+		newSnapshotsCmd(a),
+		newVersionCmd(),
+		newDebugCmd(a),
+	)
 	return root
 }
 
