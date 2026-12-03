@@ -47,8 +47,22 @@ type Snapshot struct {
 	Dirs         int64 `json:"dirs"`
 	Symlinks     int64 `json:"symlinks"`
 	LogicalBytes int64 `json:"logical_bytes"` // total size of all files
-	NewChunks    int64 `json:"new_chunks"`    // chunks this backup added to the store
-	NewBytes     int64 `json:"new_bytes"`     // plaintext bytes of those chunks
+
+	// How the backup handled each file: taken from the parent without
+	// reading, read again although it was in the parent, or not in the
+	// parent at all. BytesRead is how much file data was actually read.
+	FilesUnchanged int64 `json:"files_unchanged"`
+	FilesChanged   int64 `json:"files_changed"`
+	FilesNew       int64 `json:"files_new"`
+	BytesRead      int64 `json:"bytes_read"`
+
+	// What the backup added to the store, as plaintext before compression.
+	NewChunks    int64 `json:"new_chunks"` // data chunks
+	NewBytes     int64 `json:"new_bytes"`
+	NewTrees     int64 `json:"new_trees"` // tree nodes
+	NewTreeBytes int64 `json:"new_tree_bytes"`
+
+	DurationMs int64 `json:"duration_ms"`
 }
 
 type file struct {

@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"runtime"
+	"time"
 
 	"github.com/KartikeyaBomb/vaultline/internal/chunker"
 	"github.com/KartikeyaBomb/vaultline/internal/hash"
@@ -24,6 +25,8 @@ import (
 type ChunkStore interface {
 	Put(id hash.ChunkID, data []byte) (written bool, err error)
 	Get(id hash.ChunkID) ([]byte, error)
+	// HasChunks reports, for each id, whether the store has that chunk.
+	HasChunks(ids []hash.ChunkID) ([]bool, error)
 }
 
 // Options configures Backup and Restore. The zero value uses defaults.
@@ -36,6 +39,14 @@ type Options struct {
 	// Log receives warnings, such as files skipped during backup.
 	// Nil means slog.Default().
 	Log *slog.Logger
+
+	// Parent is the dataset's previous snapshot, for incremental backups.
+	// Nil makes Backup read every file. Restore ignores it.
+	Parent *Parent
+	// Exclude lists directories Backup leaves out, such as the chunk store
+	// itself when it lives inside the tree being backed up. Restore ignores
+	// it.
+	Exclude []string
 }
 
 func (o Options) withDefaults() Options {
@@ -59,15 +70,32 @@ type Stats struct {
 	// Skipped counts entries a backup left out: sockets, devices, FIFOs and
 	// files that vanished during the walk.
 	Skipped int64
+	// Excluded counts directories left out because of Options.Exclude.
+	Excluded int64
 	// LogicalBytes is the total size of all regular files.
 	LogicalBytes int64
 	// ChunkRefs is the number of file chunk references, including repeats.
 	ChunkRefs int64
-	// NewChunks and NewBytes count chunks (data and tree nodes) that a backup
-	// added to the store; chunks the store already had are not counted.
-	// NewBytes is plaintext size, before compression.
-	NewChunks int64
-	NewBytes  int64
+
+	// Backup only: how each regular file was handled. FilesUnchanged were
+	// taken from the parent snapshot without reading them; FilesChanged
+	// existed in the parent but were read again; FilesNew were not in the
+	// parent.
+	FilesUnchanged int64
+	FilesChanged   int64
+	FilesNew       int64
+	// BytesRead is how much file data the backup actually read.
+	BytesRead int64
+	// NewChunks and NewBytes count data chunks the backup added to the
+	// store; NewTrees and NewTreeBytes count tree nodes. Chunks the store
+	// already had are not counted. Byte counts are plaintext, before
+	// compression.
+	NewChunks    int64
+	NewBytes     int64
+	NewTrees     int64
+	NewTreeBytes int64
+	// Duration is how long the backup took.
+	Duration time.Duration
 }
 
 // Unix permission bits beyond fs.ModePerm.

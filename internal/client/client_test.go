@@ -235,6 +235,12 @@ func openStore(t *testing.T) *chunkstore.Store {
 	return s
 }
 
+// runBackup calls Backup without a parent and returns the root and stats.
+func runBackup(ctx context.Context, store ChunkStore, dir string, opts Options) (hash.ChunkID, Stats, error) {
+	res, err := Backup(ctx, store, dir, opts)
+	return res.Root, res.Stats, err
+}
+
 // The F3 golden test: backup → restore → identical tree, and the same tree
 // always gets the same root ID.
 func TestGoldenRoundTrip(t *testing.T) {
@@ -243,7 +249,7 @@ func TestGoldenRoundTrip(t *testing.T) {
 	store := openStore(t)
 	ctx := context.Background()
 
-	root, stats, err := Backup(ctx, store, src, Options{})
+	root, stats, err := runBackup(ctx, store, src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,15 +261,15 @@ func TestGoldenRoundTrip(t *testing.T) {
 		t.Errorf("no dedup: stored %d new bytes for %d logical", stats.NewBytes, stats.LogicalBytes)
 	}
 
-	again, stats2, err := Backup(ctx, store, src, Options{})
+	again, stats2, err := runBackup(ctx, store, src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if again != root {
 		t.Fatalf("second backup of an unchanged tree: root %s, want %s", again.Short(), root.Short())
 	}
-	if stats2.NewChunks != 0 {
-		t.Errorf("second backup stored %d new chunks, want 0", stats2.NewChunks)
+	if stats2.NewChunks != 0 || stats2.NewTrees != 0 {
+		t.Errorf("second backup stored %d chunks and %d trees, want 0", stats2.NewChunks, stats2.NewTrees)
 	}
 
 	dest := filepath.Join(t.TempDir(), "restore")
@@ -279,7 +285,7 @@ func TestGoldenRoundTrip(t *testing.T) {
 
 	// Backing up the restored tree gives the same root: every byte and every
 	// piece of recorded metadata came back.
-	fromRestore, _, err := Backup(ctx, store, dest, Options{})
+	fromRestore, _, err := runBackup(ctx, store, dest, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,14 +300,14 @@ func TestChangeOneFile(t *testing.T) {
 	makeTree(t, src)
 	store := openStore(t)
 	ctx := context.Background()
-	root, _, err := Backup(ctx, store, src, Options{})
+	root, _, err := runBackup(ctx, store, src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(src, "a/b/secret"), []byte("changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	root2, stats, err := Backup(ctx, store, src, Options{})
+	root2, stats, err := runBackup(ctx, store, src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,8 +315,8 @@ func TestChangeOneFile(t *testing.T) {
 		t.Fatal("root unchanged after editing a file")
 	}
 	// 1 data chunk + tree nodes for a/b, a and the root.
-	if stats.NewChunks != 4 {
-		t.Errorf("stored %d new chunks, want 4", stats.NewChunks)
+	if stats.NewChunks != 1 || stats.NewTrees != 3 {
+		t.Errorf("stored %d chunks and %d trees, want 1 and 3", stats.NewChunks, stats.NewTrees)
 	}
 }
 
@@ -320,7 +326,7 @@ func TestUnsupportedTypesSkipped(t *testing.T) {
 		t.Skipf("mkfifo: %v", err)
 	}
 	writeFile(t, filepath.Join(src, "file"), []byte("x"), 0o644)
-	_, stats, err := Backup(context.Background(), openStore(t), src, Options{})
+	_, stats, err := runBackup(context.Background(), openStore(t), src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,11 +337,11 @@ func TestUnsupportedTypesSkipped(t *testing.T) {
 
 func TestEmptyTree(t *testing.T) {
 	store := openStore(t)
-	root, stats, err := Backup(context.Background(), store, t.TempDir(), Options{})
+	root, stats, err := runBackup(context.Background(), store, t.TempDir(), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Files != 0 || stats.NewChunks != 1 {
+	if stats.Files != 0 || stats.NewChunks != 0 || stats.NewTrees != 1 {
 		t.Fatalf("stats %+v, want only the empty root tree", stats)
 	}
 	dest := filepath.Join(t.TempDir(), "out")
@@ -351,7 +357,7 @@ func TestRestoreRefusesNonEmptyDest(t *testing.T) {
 	store := openStore(t)
 	src := t.TempDir()
 	writeFile(t, filepath.Join(src, "f"), []byte("x"), 0o644)
-	root, _, err := Backup(context.Background(), store, src, Options{})
+	root, _, err := runBackup(context.Background(), store, src, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +387,7 @@ func TestRestoreDetectsBadChunks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openStore(t)
-			root, _, err := Backup(context.Background(), store, src, Options{})
+			root, _, err := runBackup(context.Background(), store, src, Options{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -407,7 +413,7 @@ func firstChunk(t *testing.T, data []byte) []byte {
 	}}
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "f"), data, 0o644)
-	if _, _, err := Backup(context.Background(), s, dir, Options{Workers: 1}); err != nil {
+	if _, _, err := runBackup(context.Background(), s, dir, Options{Workers: 1}); err != nil {
 		t.Fatal(err)
 	}
 	return first
@@ -419,6 +425,9 @@ type recordingStore struct {
 
 func (s *recordingStore) Put(id hash.ChunkID, d []byte) (bool, error) { s.put(id, d); return true, nil }
 func (s *recordingStore) Get(hash.ChunkID) ([]byte, error)            { return nil, chunkstore.ErrNotFound }
+func (s *recordingStore) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+	return make([]bool, len(ids)), nil
+}
 
 // corruptChunk flips a byte in the chunk's file on disk.
 func corruptChunk(s *chunkstore.Store, id hash.ChunkID) error {
@@ -438,7 +447,7 @@ func TestBackupStoreError(t *testing.T) {
 	writeFile(t, filepath.Join(src, "f"), randBytes(6, 1<<20), 0o644)
 	boom := errors.New("disk on fire")
 	s := &failingStore{err: boom}
-	if _, _, err := Backup(context.Background(), s, src, Options{}); !errors.Is(err, boom) {
+	if _, _, err := runBackup(context.Background(), s, src, Options{}); !errors.Is(err, boom) {
 		t.Fatalf("got %v, want %v", err, boom)
 	}
 }
@@ -447,13 +456,16 @@ type failingStore struct{ err error }
 
 func (s *failingStore) Put(hash.ChunkID, []byte) (bool, error) { return false, s.err }
 func (s *failingStore) Get(hash.ChunkID) ([]byte, error)       { return nil, s.err }
+func (s *failingStore) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+	return make([]bool, len(ids)), nil // so that Put is reached and fails
+}
 
 func TestCancel(t *testing.T) {
 	src := t.TempDir()
 	writeFile(t, filepath.Join(src, "f"), randBytes(7, 4<<20), 0o644)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, _, err := Backup(ctx, openStore(t), src, Options{}); !errors.Is(err, context.Canceled) {
+	if _, _, err := runBackup(ctx, openStore(t), src, Options{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v, want context.Canceled", err)
 	}
 }

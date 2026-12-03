@@ -337,3 +337,29 @@ func BenchmarkGet(b *testing.B) {
 		}
 	}
 }
+
+func TestHasChunksAndUsage(t *testing.T) {
+	s := openTest(t)
+	a := mustPut(t, s, randBytes(10, 1000))
+	b := mustPut(t, s, randBytes(11, 2000))
+	missing := hash.Sum([]byte("not stored"))
+
+	have, err := s.HasChunks([]hash.ChunkID{a, missing, b, a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []bool{true, false, true, true}; fmt.Sprint(have) != fmt.Sprint(want) {
+		t.Fatalf("HasChunks = %v, want %v", have, want)
+	}
+	if have, err := s.HasChunks(nil); err != nil || len(have) != 0 {
+		t.Fatalf("HasChunks(nil) = %v, %v", have, err)
+	}
+
+	n, size, err := s.Usage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 || size <= 0 {
+		t.Fatalf("Usage = %d chunks, %d bytes", n, size)
+	}
+}
