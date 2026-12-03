@@ -202,6 +202,43 @@ func (s *Store) Has(id hash.ChunkID) (bool, error) {
 	}
 }
 
+// HasChunks reports, for each id, whether the chunk is present. It is the
+// batched form of Has that the backup client calls before uploading, so only
+// missing chunks are sent; over the network (F5) one call covers thousands
+// of chunks.
+func (s *Store) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+	have := make([]bool, len(ids))
+	for i, id := range ids {
+		ok, err := s.Has(id)
+		if err != nil {
+			return nil, err
+		}
+		have[i] = ok
+	}
+	return have, nil
+}
+
+// Usage returns the number of chunks in the store and their total size on
+// disk (compressed). Chunks not referenced by any snapshot are included.
+func (s *Store) Usage() (chunks, diskBytes int64, err error) {
+	err = filepath.WalkDir(filepath.Join(s.root, dirChunks), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		chunks++
+		diskBytes += fi.Size()
+		return nil
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("chunkstore: usage: %w", err)
+	}
+	return chunks, diskBytes, nil
+}
+
 // Delete removes chunk id. Deleting an absent chunk is not an error.
 func (s *Store) Delete(id hash.ChunkID) error {
 	p := s.path(id)
