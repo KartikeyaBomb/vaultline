@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/semaphore"
+
 	pb "github.com/KartikeyaBomb/vaultline/gen/vaultline/v1"
 	"github.com/KartikeyaBomb/vaultline/internal/chunker"
 	"github.com/KartikeyaBomb/vaultline/internal/fileindex"
@@ -87,7 +89,7 @@ func Backup(ctx context.Context, store ChunkStore, dir string, opts Options) (Re
 		opts:    opts,
 		store:   store,
 		chunker: ch,
-		up:      newUploader(ctx, store, opts.Workers),
+		up:      newUploader(ctx, store, opts.PutWorkers),
 		start:   start,
 		exclude: exclude,
 		index:   fileindex.New(),
@@ -320,7 +322,7 @@ func findEntry(n *pb.TreeNode, name []byte) *pb.Entry {
 // returns nil, so the files below are read again instead of failing the
 // backup.
 func (b *backup) loadTree(id hash.ChunkID, rel string) *pb.TreeNode {
-	data, err := b.store.Get(id)
+	data, err := b.store.Get(b.ctx, id)
 	if err == nil {
 		var n *pb.TreeNode
 		if n, err = tree.Decode(data); err == nil {
@@ -379,16 +381,32 @@ const (
 	hasBatchMaxBytes = 32 << 20
 )
 
+// Limits on one upload call when the store is a BatchPutter: big enough to
+// amortize the call, small enough that 32 of them in flight stay bounded.
+const (
+	putGroupMax      = 64
+	putGroupMaxBytes = 4 << 20
+)
+
+// maxQueuedBytes bounds chunk data that has been checked and is waiting for
+// or being uploaded. Bounding bytes rather than jobs lets the walker keep
+// reading while a whole batch uploads, whatever the job size, and caps
+// backup memory at about hasBatchMaxBytes + maxQueuedBytes.
+const maxQueuedBytes = 64 << 20
+
 // uploader checks chunks against the store in batches with HasChunks and
 // stores the missing ones on a pool of workers. Each distinct chunk is
-// handled at most once per backup.
+// handled at most once per backup. If the store is a BatchPutter, each
+// worker call carries a group of chunks; otherwise one chunk.
 //
 // put and wait must be called from one goroutine (the walker).
 type uploader struct {
 	ctx   context.Context
 	store ChunkStore
-	jobs  chan upload
+	batch BatchPutter // nil if store doesn't implement it
+	jobs  chan []upload
 	wg    sync.WaitGroup
+	queue *semaphore.Weighted // bytes queued or in flight
 
 	seen         map[hash.ChunkID]struct{}
 	pending      []upload
@@ -410,9 +428,11 @@ func newUploader(ctx context.Context, store ChunkStore, workers int) *uploader {
 	u := &uploader{
 		ctx:   ctx,
 		store: store,
-		jobs:  make(chan upload, 2*workers),
+		jobs:  make(chan []upload, hasBatchMax),
 		seen:  make(map[hash.ChunkID]struct{}),
+		queue: semaphore.NewWeighted(maxQueuedBytes),
 	}
+	u.batch, _ = store.(BatchPutter)
 	for range workers {
 		u.wg.Add(1)
 		go u.work()
@@ -450,7 +470,7 @@ func (u *uploader) flush() error {
 	for i, j := range batch {
 		ids[i] = j.id
 	}
-	have, err := u.store.HasChunks(ids)
+	have, err := u.store.HasChunks(u.ctx, ids)
 	if err == nil && len(have) != len(ids) {
 		err = fmt.Errorf("HasChunks returned %d results for %d ids", len(have), len(ids))
 	}
@@ -459,32 +479,64 @@ func (u *uploader) flush() error {
 		u.fail(err)
 		return err
 	}
-	for i, j := range batch {
-		if have[i] {
-			continue
+	var group []upload
+	groupBytes := 0
+	send := func() error {
+		if len(group) == 0 {
+			return nil
+		}
+		// Released by the worker once the group is stored.
+		if err := u.queue.Acquire(u.ctx, int64(min(groupBytes, maxQueuedBytes))); err != nil {
+			return err
 		}
 		select {
-		case u.jobs <- j:
+		case u.jobs <- group:
+			group, groupBytes = nil, 0
+			return nil
 		case <-u.ctx.Done():
 			return u.ctx.Err()
 		}
 	}
-	return nil
+	for i, j := range batch {
+		if have[i] {
+			continue
+		}
+		group = append(group, j)
+		groupBytes += len(j.data)
+		if u.batch == nil || len(group) >= putGroupMax || groupBytes >= putGroupMaxBytes {
+			if err := send(); err != nil {
+				return err
+			}
+		}
+	}
+	return send()
 }
 
 func (u *uploader) work() {
 	defer u.wg.Done()
-	for j := range u.jobs {
-		if u.firstErr() != nil || u.ctx.Err() != nil {
-			continue // drain
+	for g := range u.jobs {
+		u.process(g)
+		size := 0
+		for _, j := range g {
+			size += len(j.data)
 		}
-		written, err := u.store.Put(j.id, j.data)
-		if err != nil {
-			u.fail(fmt.Errorf("store chunk %s: %w", j.id.Short(), err))
-			continue
-		}
+		u.queue.Release(int64(min(size, maxQueuedBytes)))
+	}
+}
+
+// process stores one group and counts what was new.
+func (u *uploader) process(g []upload) {
+	if u.firstErr() != nil || u.ctx.Err() != nil {
+		return // drain
+	}
+	written, err := u.store1(g)
+	if err != nil {
+		u.fail(err)
+		return
+	}
+	for i, j := range g {
 		switch {
-		case !written: // stored by someone else since HasChunks
+		case !written[i]: // stored by someone else since HasChunks
 		case j.tree:
 			u.newTrees.Add(1)
 			u.newTreeBytes.Add(int64(len(j.data)))
@@ -493,6 +545,33 @@ func (u *uploader) work() {
 			u.newBytes.Add(int64(len(j.data)))
 		}
 	}
+}
+
+// store1 stores one group with a single call if the store supports it.
+func (u *uploader) store1(g []upload) ([]bool, error) {
+	if u.batch != nil {
+		chunks := make([]Chunk, len(g))
+		for i, j := range g {
+			chunks[i] = Chunk{ID: j.id, Data: j.data}
+		}
+		written, err := u.batch.PutBatch(u.ctx, chunks)
+		if err == nil && len(written) != len(g) {
+			err = fmt.Errorf("PutBatch returned %d results for %d chunks", len(written), len(g))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("store %d chunks: %w", len(g), err)
+		}
+		return written, nil
+	}
+	written := make([]bool, len(g))
+	for i, j := range g {
+		w, err := u.store.Put(u.ctx, j.id, j.data)
+		if err != nil {
+			return nil, fmt.Errorf("store chunk %s: %w", j.id.Short(), err)
+		}
+		written[i] = w
+	}
+	return written, nil
 }
 
 func (u *uploader) firstErr() error {

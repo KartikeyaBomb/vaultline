@@ -5,37 +5,87 @@
 // content-defined chunks, stores them, and builds tree nodes bottom-up. The
 // result is the root tree node's ID. Restore does the reverse.
 //
-// In F3 the store is the local chunkstore. The ChunkStore interface is the
-// seam where the network client plugs in later (F5).
+// The store is either a local chunkstore (Local) or a node reached over
+// gRPC (package rpc); both implement ChunkStore.
 package client
 
 import (
+	"context"
 	"io/fs"
 	"log/slog"
-	"runtime"
 	"time"
 
 	"github.com/KartikeyaBomb/vaultline/internal/chunker"
+	"github.com/KartikeyaBomb/vaultline/internal/chunkstore"
 	"github.com/KartikeyaBomb/vaultline/internal/hash"
 )
 
-// ChunkStore is where chunks are written and read. *chunkstore.Store
-// implements it. Implementations must be safe for concurrent use and must
-// verify a chunk's hash on Get.
+// ChunkStore is where chunks are written and read. Implementations must be
+// safe for concurrent use, must verify a chunk's hash on Get, and should
+// stop work when ctx is done.
 type ChunkStore interface {
-	Put(id hash.ChunkID, data []byte) (written bool, err error)
-	Get(id hash.ChunkID) ([]byte, error)
+	Put(ctx context.Context, id hash.ChunkID, data []byte) (written bool, err error)
+	Get(ctx context.Context, id hash.ChunkID) ([]byte, error)
 	// HasChunks reports, for each id, whether the store has that chunk.
-	HasChunks(ids []hash.ChunkID) ([]bool, error)
+	HasChunks(ctx context.Context, ids []hash.ChunkID) ([]bool, error)
+}
+
+// Chunk is a chunk to store.
+type Chunk struct {
+	ID   hash.ChunkID
+	Data []byte
+}
+
+// BatchPutter is implemented by stores that take many chunks in one call,
+// such as the gRPC client, which streams them. Backup uses it when present.
+type BatchPutter interface {
+	// PutBatch stores chunks and reports, in order, which ones were new.
+	PutBatch(ctx context.Context, chunks []Chunk) (written []bool, err error)
+}
+
+// LocalStore adapts a local *chunkstore.Store to ChunkStore. The embedded
+// store's other methods (Delete, Iterate, Usage, ...) remain available.
+type LocalStore struct {
+	*chunkstore.Store
+}
+
+// Local wraps s as a ChunkStore.
+func Local(s *chunkstore.Store) *LocalStore { return &LocalStore{s} }
+
+// Put implements ChunkStore.
+func (l *LocalStore) Put(ctx context.Context, id hash.ChunkID, data []byte) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return l.Store.Put(id, data)
+}
+
+// Get implements ChunkStore.
+func (l *LocalStore) Get(ctx context.Context, id hash.ChunkID) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return l.Store.Get(id)
+}
+
+// HasChunks implements ChunkStore.
+func (l *LocalStore) HasChunks(ctx context.Context, ids []hash.ChunkID) ([]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return l.Store.HasChunks(ids)
 }
 
 // Options configures Backup and Restore. The zero value uses defaults.
 type Options struct {
 	// Chunker sets the chunk sizes. Zero means chunker.DefaultParams().
 	Chunker chunker.Params
-	// Workers is the number of chunks stored or fetched in parallel.
-	// Zero means GOMAXPROCS.
-	Workers int
+	// PutWorkers bounds the store calls in flight during backup (each a
+	// chunk, or a group of chunks with BatchPutter). Zero means 32.
+	PutWorkers int
+	// GetWorkers bounds the chunk fetches in flight during restore.
+	// Zero means 64.
+	GetWorkers int
 	// Log receives warnings, such as files skipped during backup.
 	// Nil means slog.Default().
 	Log *slog.Logger
@@ -53,8 +103,11 @@ func (o Options) withDefaults() Options {
 	if o.Chunker == (chunker.Params{}) {
 		o.Chunker = chunker.DefaultParams()
 	}
-	if o.Workers <= 0 {
-		o.Workers = runtime.GOMAXPROCS(0)
+	if o.PutWorkers <= 0 {
+		o.PutWorkers = 32
+	}
+	if o.GetWorkers <= 0 {
+		o.GetWorkers = 64
 	}
 	if o.Log == nil {
 		o.Log = slog.Default()

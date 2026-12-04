@@ -40,6 +40,7 @@ func newRootCmd() *cobra.Command {
 		newRestoreCmd(a),
 		newSnapshotsCmd(a),
 		newStatsCmd(a),
+		newNodeCmd(a),
 		newVersionCmd(),
 		newDebugCmd(a),
 	)

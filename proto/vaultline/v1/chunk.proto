@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package vaultline.v1;
+
+option go_package = "github.com/KartikeyaBomb/vaultline/gen/vaultline/v1;vaultlinev1";
+
+// ChunkService stores content-addressed chunks on one node.
+//
+// A chunk's ID is the BLAKE3-256 hash of its plaintext. The server checks
+// that hash on every write and rejects data that doesn't match, and it
+// verifies every chunk it reads. Data travels as plaintext; the node
+// compresses it on disk.
+//
+// Errors use gRPC status codes: NOT_FOUND for a missing chunk, DATA_LOSS for
+// a chunk that failed verification on disk, INVALID_ARGUMENT for a bad ID,
+// an oversized chunk or data that doesn't match its ID.
+service ChunkService {
+  // PutChunk stores one chunk.
+  rpc PutChunk(PutChunkRequest) returns (PutChunkResponse);
+  // PutChunks stores many chunks over one stream, one chunk per message.
+  // The response lists, in order, which chunks were new. If any chunk is
+  // rejected the call fails; chunks before it may already be stored, which
+  // is harmless because writes are idempotent.
+  rpc PutChunks(stream PutChunksRequest) returns (PutChunksResponse);
+  // GetChunk returns one chunk's plaintext.
+  rpc GetChunk(GetChunkRequest) returns (GetChunkResponse);
+  // HasChunks reports which of up to 4,096 chunks the node has.
+  rpc HasChunks(HasChunksRequest) returns (HasChunksResponse);
+  // DeleteChunks removes chunks. Deleting a missing chunk is not an error.
+  rpc DeleteChunks(DeleteChunksRequest) returns (DeleteChunksResponse);
+  // GetStoreUsage reports how many chunks the node holds and their size on
+  // disk.
+  rpc GetStoreUsage(GetStoreUsageRequest) returns (GetStoreUsageResponse);
+}
+
+message PutChunkRequest {
+  bytes id = 1;
+  bytes data = 2;
+}
+
+message PutChunkResponse {
+  // written is false if the node already had the chunk.
+  bool written = 1;
+}
+
+message PutChunksRequest {
+  bytes id = 1;
+  bytes data = 2;
+}
+
+message PutChunksResponse {
+  // written[i] is false if the node already had the i-th chunk.
+  repeated bool written = 1;
+}
+
+message GetChunkRequest {
+  bytes id = 1;
+}
+
+message GetChunkResponse {
+  bytes data = 1;
+}
+
+message HasChunksRequest {
+  repeated bytes ids = 1;
+}
+
+message HasChunksResponse {
+  // have[i] reports whether the node has ids[i].
+  repeated bool have = 1;
+}
+
+message DeleteChunksRequest {
+  repeated bytes ids = 1;
+}
+
+message DeleteChunksResponse {}
+
+message GetStoreUsageRequest {}
+
+message GetStoreUsageResponse {
+  int64 chunks = 1;
+  // disk_bytes is the compressed size on disk, including chunks no
+  // snapshot references.
+  int64 disk_bytes = 2;
+}

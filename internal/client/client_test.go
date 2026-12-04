@@ -225,14 +225,14 @@ func fileHash(t *testing.T, p string) [32]byte {
 	return [32]byte(h.Sum(nil))
 }
 
-func openStore(t *testing.T) *chunkstore.Store {
+func openStore(t *testing.T) *LocalStore {
 	t.Helper()
 	s, err := chunkstore.Open(t.TempDir(), chunkstore.Options{NoSync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.Close() })
-	return s
+	return Local(s)
 }
 
 // runBackup calls Backup without a parent and returns the root and stats.
@@ -379,10 +379,10 @@ func TestRestoreDetectsBadChunks(t *testing.T) {
 
 	for _, tc := range []struct {
 		name    string
-		break_  func(s *chunkstore.Store, id hash.ChunkID) error
+		break_  func(s *LocalStore, id hash.ChunkID) error
 		wantErr error
 	}{
-		{"missing", func(s *chunkstore.Store, id hash.ChunkID) error { return s.Delete(id) }, chunkstore.ErrNotFound},
+		{"missing", func(s *LocalStore, id hash.ChunkID) error { return s.Delete(id) }, chunkstore.ErrNotFound},
 		{"corrupt", corruptChunk, chunkstore.ErrCorrupt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -413,7 +413,7 @@ func firstChunk(t *testing.T, data []byte) []byte {
 	}}
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "f"), data, 0o644)
-	if _, _, err := runBackup(context.Background(), s, dir, Options{Workers: 1}); err != nil {
+	if _, _, err := runBackup(context.Background(), s, dir, Options{PutWorkers: 1}); err != nil {
 		t.Fatal(err)
 	}
 	return first
@@ -423,14 +423,19 @@ type recordingStore struct {
 	put func(hash.ChunkID, []byte)
 }
 
-func (s *recordingStore) Put(id hash.ChunkID, d []byte) (bool, error) { s.put(id, d); return true, nil }
-func (s *recordingStore) Get(hash.ChunkID) ([]byte, error)            { return nil, chunkstore.ErrNotFound }
-func (s *recordingStore) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+func (s *recordingStore) Put(_ context.Context, id hash.ChunkID, d []byte) (bool, error) {
+	s.put(id, d)
+	return true, nil
+}
+func (s *recordingStore) Get(context.Context, hash.ChunkID) ([]byte, error) {
+	return nil, chunkstore.ErrNotFound
+}
+func (s *recordingStore) HasChunks(_ context.Context, ids []hash.ChunkID) ([]bool, error) {
 	return make([]bool, len(ids)), nil
 }
 
 // corruptChunk flips a byte in the chunk's file on disk.
-func corruptChunk(s *chunkstore.Store, id hash.ChunkID) error {
+func corruptChunk(s *LocalStore, id hash.ChunkID) error {
 	h := id.String()
 	p := filepath.Join(s.Root(), "chunks", h[0:2], h[2:4], h)
 	b, err := os.ReadFile(p)
@@ -454,9 +459,9 @@ func TestBackupStoreError(t *testing.T) {
 
 type failingStore struct{ err error }
 
-func (s *failingStore) Put(hash.ChunkID, []byte) (bool, error) { return false, s.err }
-func (s *failingStore) Get(hash.ChunkID) ([]byte, error)       { return nil, s.err }
-func (s *failingStore) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+func (s *failingStore) Put(context.Context, hash.ChunkID, []byte) (bool, error) { return false, s.err }
+func (s *failingStore) Get(context.Context, hash.ChunkID) ([]byte, error)       { return nil, s.err }
+func (s *failingStore) HasChunks(_ context.Context, ids []hash.ChunkID) ([]bool, error) {
 	return make([]bool, len(ids)), nil // so that Put is reached and fails
 }
 

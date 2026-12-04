@@ -1,0 +1,83 @@
+syntax = "proto3";
+
+package vaultline.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/KartikeyaBomb/vaultline/gen/vaultline/v1;vaultlinev1";
+
+// SnapshotService is the snapshot catalog. In F5 a single node keeps it in a
+// JSON file; F6 moves it into the Raft-replicated state machine behind the
+// same API.
+service SnapshotService {
+  // CommitSnapshot records a snapshot whose chunks are all stored. The
+  // client chooses the ID (a ULID). A duplicate ID is ALREADY_EXISTS.
+  rpc CommitSnapshot(CommitSnapshotRequest) returns (CommitSnapshotResponse);
+  // ListSnapshots returns snapshots oldest first, optionally of one dataset.
+  rpc ListSnapshots(ListSnapshotsRequest) returns (ListSnapshotsResponse);
+  // FindSnapshot resolves a full ID, a unique ID prefix, or "latest".
+  // NOT_FOUND if nothing matches; FAILED_PRECONDITION if a prefix is
+  // ambiguous.
+  rpc FindSnapshot(FindSnapshotRequest) returns (FindSnapshotResponse);
+  // LatestSnapshot returns a dataset's newest snapshot, or NOT_FOUND.
+  rpc LatestSnapshot(LatestSnapshotRequest) returns (LatestSnapshotResponse);
+}
+
+// Snapshot mirrors one catalog record. Byte counts are plaintext.
+message Snapshot {
+  string id = 1;
+  string dataset = 2;
+  // root is the 32-byte ID of the root tree node.
+  bytes root = 3;
+  string parent = 4;
+  string source = 5;
+  google.protobuf.Timestamp created_at = 6;
+
+  int64 files = 7;
+  int64 dirs = 8;
+  int64 symlinks = 9;
+  int64 logical_bytes = 10;
+
+  int64 files_unchanged = 11;
+  int64 files_changed = 12;
+  int64 files_new = 13;
+  int64 bytes_read = 14;
+
+  int64 new_chunks = 15;
+  int64 new_bytes = 16;
+  int64 new_trees = 17;
+  int64 new_tree_bytes = 18;
+
+  int64 duration_ms = 19;
+}
+
+message CommitSnapshotRequest {
+  Snapshot snapshot = 1;
+}
+
+message CommitSnapshotResponse {}
+
+message ListSnapshotsRequest {
+  // dataset, if set, limits the list to one dataset.
+  string dataset = 1;
+}
+
+message ListSnapshotsResponse {
+  repeated Snapshot snapshots = 1;
+}
+
+message FindSnapshotRequest {
+  string ref = 1;
+}
+
+message FindSnapshotResponse {
+  Snapshot snapshot = 1;
+}
+
+message LatestSnapshotRequest {
+  string dataset = 1;
+}
+
+message LatestSnapshotResponse {
+  Snapshot snapshot = 1;
+}

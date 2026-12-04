@@ -124,15 +124,15 @@ func TestAppendOneFileInThousand(t *testing.T) {
 
 // freshCopy returns a new store holding every chunk in src, so each subtest
 // starts from the same state.
-func freshCopy(t *testing.T, src *chunkstore.Store) *chunkstore.Store {
+func freshCopy(t *testing.T, src *LocalStore) *LocalStore {
 	t.Helper()
 	dst := openStore(t)
 	err := src.Iterate(func(id hash.ChunkID) error {
-		data, err := src.Get(id)
+		data, err := src.Store.Get(id)
 		if err != nil {
 			return err
 		}
-		_, err = dst.Put(id, data)
+		_, err = dst.Store.Put(id, data)
 		return err
 	})
 	if err != nil {
@@ -251,7 +251,7 @@ func TestExclude(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	res, err := Backup(context.Background(), s, src, Options{Exclude: []string{inner}})
+	res, err := Backup(context.Background(), Local(s), src, Options{Exclude: []string{inner}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,22 +262,22 @@ func TestExclude(t *testing.T) {
 
 // countingStore counts calls into a real store.
 type countingStore struct {
-	*chunkstore.Store
+	*LocalStore
 	hasCalls, hasIDs, maxBatch, puts atomic.Int64
 }
 
-func (c *countingStore) HasChunks(ids []hash.ChunkID) ([]bool, error) {
+func (c *countingStore) HasChunks(ctx context.Context, ids []hash.ChunkID) ([]bool, error) {
 	c.hasCalls.Add(1)
 	c.hasIDs.Add(int64(len(ids)))
 	if n := int64(len(ids)); n > c.maxBatch.Load() {
 		c.maxBatch.Store(n)
 	}
-	return c.Store.HasChunks(ids)
+	return c.LocalStore.HasChunks(ctx, ids)
 }
 
-func (c *countingStore) Put(id hash.ChunkID, data []byte) (bool, error) {
+func (c *countingStore) Put(ctx context.Context, id hash.ChunkID, data []byte) (bool, error) {
 	c.puts.Add(1)
-	return c.Store.Put(id, data)
+	return c.LocalStore.Put(ctx, id, data)
 }
 
 // Backup checks chunks in batches of at most 4,096 and only uploads the
@@ -289,7 +289,7 @@ func TestHasChunksBatching(t *testing.T) {
 		os.MkdirAll(dir, 0o755)
 		writeFile(t, filepath.Join(dir, fmt.Sprint(i)), []byte(fmt.Sprintf("file %d", i)), 0o644)
 	}
-	cs := &countingStore{Store: openStore(t)}
+	cs := &countingStore{LocalStore: openStore(t)}
 	res, err := Backup(context.Background(), cs, src, Options{})
 	if err != nil {
 		t.Fatal(err)

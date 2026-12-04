@@ -34,7 +34,7 @@ func Restore(ctx context.Context, store ChunkStore, root hash.ChunkID, dest stri
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	r := &restore{ctx: ctx, store: store, fetch: newFetcher(ctx, store, opts.Workers)}
+	r := &restore{ctx: ctx, store: store, fetch: newFetcher(ctx, store, opts.GetWorkers)}
 	walkErr := r.dir(root, dest)
 	if walkErr != nil {
 		cancel()
@@ -86,7 +86,7 @@ type dirMeta struct {
 
 // dir restores the contents of tree node id into the existing directory path.
 func (r *restore) dir(id hash.ChunkID, path string) error {
-	data, err := r.store.Get(id)
+	data, err := r.store.Get(r.ctx, id)
 	if err != nil {
 		return fmt.Errorf("%s: fetch tree %s: %w", path, id.Short(), err)
 	}
@@ -258,7 +258,7 @@ func (f *fetcher) do(j fetch) error {
 	if j.file.failed.Load() || f.firstErr() != nil || f.ctx.Err() != nil {
 		return nil // drain; the error is already recorded
 	}
-	data, err := f.store.Get(j.id)
+	data, err := f.store.Get(f.ctx, j.id)
 	if err != nil {
 		return fmt.Errorf("%s: chunk %s: %w", j.file.path, j.id.Short(), err)
 	}

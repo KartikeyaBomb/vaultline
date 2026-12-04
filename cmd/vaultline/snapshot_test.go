@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KartikeyaBomb/vaultline/internal/catalog"
 	"github.com/KartikeyaBomb/vaultline/internal/fileindex"
@@ -95,5 +98,84 @@ func TestHumanBytes(t *testing.T) {
 		if got := humanBytes(n); got != want {
 			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
 		}
+	}
+}
+
+// The CLI against a real node: start `vaultline node`, back up and restore
+// with --node, list snapshots and stats, then stop the node with its context.
+func TestNodeCLI(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	lis.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	nodeDir := t.TempDir()
+	done := make(chan error, 1)
+	go func() {
+		cmd := newRootCmd()
+		cmd.SetOut(io.Discard)
+		cmd.SetArgs([]string{"node", "--id", "node-1", "--data-dir", nodeDir, "--listen", addr, "--log-level", "error"})
+		done <- cmd.ExecuteContext(ctx)
+	}()
+	waitForPort(t, addr)
+
+	src := t.TempDir()
+	os.WriteFile(filepath.Join(src, "a.txt"), []byte("over the wire"), 0o644)
+	cache := t.TempDir()
+	out := run(t, "backup", "--node", addr, "--cache-dir", cache, "--dataset", "remote", src)
+	if !strings.Contains(out, "1 new;") {
+		t.Fatalf("backup output: %s", out)
+	}
+	if list := run(t, "snapshots", "--node", addr); !strings.Contains(list, "remote") {
+		t.Fatalf("snapshots: %s", list)
+	}
+	if stats := run(t, "stats", "--node", addr); !strings.Contains(stats, "on disk") {
+		t.Fatalf("stats: %s", stats)
+	}
+	dest := filepath.Join(t.TempDir(), "out")
+	run(t, "restore", "--node", addr, "latest", dest)
+	if b, err := os.ReadFile(filepath.Join(dest, "a.txt")); err != nil || string(b) != "over the wire" {
+		t.Fatalf("restored: %q, %v", b, err)
+	}
+
+	// The data dir now belongs to node-1.
+	if err := claimDataDir(nodeDir, "node-2"); err == nil {
+		t.Fatal("a second node id was allowed on the same data dir")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("node exited with %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("node did not stop")
+	}
+}
+
+func waitForPort(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := net.Dial("tcp", addr); err == nil {
+			c.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("node never listened on %s", addr)
+}
+
+func TestStoreAndNodeAreExclusive(t *testing.T) {
+	cmd := newRootCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"snapshots", "--store", t.TempDir(), "--node", "127.0.0.1:1"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("--store and --node together were accepted")
 	}
 }

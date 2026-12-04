@@ -62,8 +62,8 @@ func TestAddListFind(t *testing.T) {
 	if _, err := c.Find("ZZZZ"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Find(missing): %v", err)
 	}
-	if err := c.Add(a); err == nil {
-		t.Fatal("duplicate id accepted")
+	if err := c.Add(a); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate id: got %v, want ErrDuplicate", err)
 	}
 }
 

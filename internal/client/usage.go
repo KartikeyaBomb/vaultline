@@ -76,7 +76,7 @@ func (w *usageWalk) tree(id hash.ChunkID) (int64, error) {
 	if err := w.ctx.Err(); err != nil {
 		return 0, err
 	}
-	data, err := w.store.Get(id)
+	data, err := w.store.Get(w.ctx, id)
 	if err != nil {
 		return 0, fmt.Errorf("usage: tree %s: %w", id.Short(), err)
 	}

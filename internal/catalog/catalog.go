@@ -34,6 +34,9 @@ var ErrNotFound = errors.New("catalog: snapshot not found")
 // ErrAmbiguous is returned when an ID prefix matches several snapshots.
 var ErrAmbiguous = errors.New("catalog: ambiguous snapshot id prefix")
 
+// ErrDuplicate is returned by Add when the snapshot ID is already taken.
+var ErrDuplicate = errors.New("catalog: duplicate snapshot id")
+
 // Snapshot is one backup of a dataset.
 type Snapshot struct {
 	ID        string       `json:"id"` // ULID, sortable by creation time
@@ -152,7 +155,7 @@ func (c *Catalog) Add(s Snapshot) error {
 	}
 	for _, old := range f.Snapshots {
 		if old.ID == s.ID {
-			return fmt.Errorf("catalog: duplicate snapshot id %s", s.ID)
+			return fmt.Errorf("%w: %s", ErrDuplicate, s.ID)
 		}
 	}
 	f.Snapshots = append(f.Snapshots, s)

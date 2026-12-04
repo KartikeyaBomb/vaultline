@@ -11,22 +11,14 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/KartikeyaBomb/vaultline/internal/catalog"
-	"github.com/KartikeyaBomb/vaultline/internal/chunkstore"
 	"github.com/KartikeyaBomb/vaultline/internal/client"
 	"github.com/KartikeyaBomb/vaultline/internal/fileindex"
 	"github.com/KartikeyaBomb/vaultline/internal/hash"
 )
 
-// storeDir returns --store if set, otherwise the configured data dir.
-func (a *app) storeDir(flag string) string {
-	if flag != "" {
-		return flag
-	}
-	return a.cfg.DataDir
-}
-
 func newBackupCmd(a *app) *cobra.Command {
-	var store, dataset, cacheDir string
+	var tf targetFlags
+	var dataset, cacheDir string
 	cmd := &cobra.Command{
 		Use:   "backup <dir>",
 		Short: "Back up a directory as a new snapshot",
@@ -44,34 +36,33 @@ func newBackupCmd(a *app) *cobra.Command {
 			if dataset == "" {
 				dataset = filepath.Base(src)
 			}
-			dir, err := filepath.Abs(a.storeDir(store))
-			if err != nil {
-				return err
-			}
 			if cacheDir == "" {
 				if cacheDir, err = defaultCacheDir(); err != nil {
 					return err
 				}
 			}
-			s, err := chunkstore.Open(dir, chunkstore.Options{})
+			t, err := a.openTarget(tf)
 			if err != nil {
 				return err
 			}
-			defer s.Close()
-			cat := catalog.Open(dir)
-			parent, err := cat.Latest(dataset)
-			if err != nil && !errors.Is(err, catalog.ErrNotFound) {
+			defer t.close()
+			ctx := cmd.Context()
+			parent, err := latestOrNone(ctx, t.cat, dataset)
+			if err != nil {
 				return err
 			}
 
-			opts := client.Options{Log: a.log, Exclude: []string{dir, cacheDir}}
+			opts := client.Options{Log: a.log, Exclude: []string{cacheDir}}
+			if t.localDir != "" {
+				opts.Exclude = append(opts.Exclude, t.localDir)
+			}
 			indexPath := fileindex.Path(cacheDir, dataset)
 			if parent.ID != "" {
 				opts.Parent = &client.Parent{Root: parent.Root, CreatedAt: parent.CreatedAt, Index: a.loadIndex(indexPath, parent.ID)}
 			}
 
 			start := time.Now()
-			res, err := client.Backup(cmd.Context(), s, src, opts)
+			res, err := client.Backup(ctx, t.store, src, opts)
 			if err != nil {
 				return err
 			}
@@ -97,7 +88,7 @@ func newBackupCmd(a *app) *cobra.Command {
 				NewTreeBytes:   st.NewTreeBytes,
 				DurationMs:     st.Duration.Milliseconds(),
 			}
-			if err := cat.Add(snap); err != nil {
+			if err := t.cat.AddSnapshot(ctx, snap); err != nil {
 				return err
 			}
 			// Only after the snapshot is recorded: an index must never name a
@@ -120,11 +111,11 @@ func newBackupCmd(a *app) *cobra.Command {
 			if st.Skipped > 0 {
 				fmt.Fprintf(w, "  skipped   %d entries (see warnings)\n", st.Skipped)
 			}
-			fmt.Fprintf(w, "  took      %s\n", st.Duration.Round(time.Millisecond))
+			fmt.Fprintf(w, "  took      %s (%s/s read)\n", st.Duration.Round(time.Millisecond), rate(st.BytesRead, st.Duration))
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&store, "store", "", "store directory (default: data_dir from config)")
+	tf.register(cmd)
 	cmd.Flags().StringVar(&dataset, "dataset", "", "dataset name (default: the directory's base name)")
 	cmd.Flags().StringVar(&cacheDir, "cache-dir", "", "where file indexes are kept (default: the user cache dir + /vaultline)")
 	return cmd
@@ -160,7 +151,7 @@ func (a *app) loadIndex(path, parentID string) *fileindex.Index {
 }
 
 func newRestoreCmd(a *app) *cobra.Command {
-	var store string
+	var tf targetFlags
 	cmd := &cobra.Command{
 		Use:   "restore <snapshot> <dest>",
 		Short: "Restore a snapshot into an empty or new directory",
@@ -168,51 +159,51 @@ func newRestoreCmd(a *app) *cobra.Command {
 			"<snapshot> is a snapshot ID, a unique prefix of one, or \"latest\".",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := a.storeDir(store)
-			snap, err := catalog.Open(dir).Find(args[0])
+			t, err := a.openTarget(tf)
 			if err != nil {
 				return err
 			}
-			s, err := chunkstore.Open(dir, chunkstore.Options{})
+			defer t.close()
+			snap, err := t.cat.FindSnapshot(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			defer s.Close()
 			start := time.Now()
-			st, err := client.Restore(cmd.Context(), s, snap.Root, args[1], client.Options{Log: a.log})
+			st, err := client.Restore(cmd.Context(), t.store, snap.Root, args[1], client.Options{Log: a.log})
 			if err != nil {
 				return err
 			}
 			took := time.Since(start)
 			fmt.Fprintf(cmd.OutOrStdout(), "restored snapshot %s to %s: %d files (%s), %d dirs, %d symlinks in %s (%s/s)\n",
 				snap.ID, args[1], st.Files, humanBytes(st.LogicalBytes), st.Dirs, st.Symlinks,
-				took.Round(time.Millisecond), humanBytes(int64(float64(st.LogicalBytes)/took.Seconds())))
+				took.Round(time.Millisecond), rate(st.LogicalBytes, took))
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&store, "store", "", "store directory (default: data_dir from config)")
+	tf.register(cmd)
 	return cmd
 }
 
 func newSnapshotsCmd(a *app) *cobra.Command {
-	var store, dataset string
+	var tf targetFlags
+	var dataset string
 	cmd := &cobra.Command{
 		Use:   "snapshots",
 		Short: "List snapshots",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			snaps, err := catalog.Open(a.storeDir(store)).List()
+			t, err := a.openTarget(tf)
+			if err != nil {
+				return err
+			}
+			defer t.close()
+			snaps, err := t.cat.ListSnapshots(cmd.Context(), dataset)
 			if err != nil {
 				return err
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 			fmt.Fprintln(w, "ID\tDATASET\tCREATED\tFILES\tSIZE\tREAD\tNEW")
-			n := 0
 			for _, s := range snaps {
-				if dataset != "" && s.Dataset != dataset {
-					continue
-				}
-				n++
 				fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n", s.ID, s.Dataset,
 					s.CreatedAt.Local().Format("2006-01-02 15:04:05"), s.Files,
 					humanBytes(s.LogicalBytes), humanBytes(s.BytesRead), humanBytes(s.NewBytes+s.NewTreeBytes))
@@ -220,19 +211,20 @@ func newSnapshotsCmd(a *app) *cobra.Command {
 			if err := w.Flush(); err != nil {
 				return err
 			}
-			if n == 0 {
-				fmt.Fprintln(os.Stderr, "no snapshots")
+			if len(snaps) == 0 {
+				fmt.Fprintln(cmd.ErrOrStderr(), "no snapshots")
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&store, "store", "", "store directory (default: data_dir from config)")
+	tf.register(cmd)
 	cmd.Flags().StringVar(&dataset, "dataset", "", "only list snapshots of this dataset")
 	return cmd
 }
 
 func newStatsCmd(a *app) *cobra.Command {
-	var store, dataset string
+	var tf targetFlags
+	var dataset string
 	cmd := &cobra.Command{
 		Use:   "stats",
 		Short: "Show logical vs. unique bytes and the dedup ratio",
@@ -242,23 +234,20 @@ func newStatsCmd(a *app) *cobra.Command {
 			"reported separately, from the chunk files on disk.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			dir := a.storeDir(store)
-			snaps, err := catalog.Open(dir).List()
+			t, err := a.openTarget(tf)
 			if err != nil {
 				return err
 			}
-			var roots []hash.ChunkID
-			for _, sn := range snaps {
-				if dataset == "" || sn.Dataset == dataset {
-					roots = append(roots, sn.Root)
-				}
-			}
-			s, err := chunkstore.Open(dir, chunkstore.Options{})
+			defer t.close()
+			snaps, err := t.cat.ListSnapshots(cmd.Context(), dataset)
 			if err != nil {
 				return err
 			}
-			defer s.Close()
-			u, err := client.ComputeUsage(cmd.Context(), s, roots)
+			roots := make([]hash.ChunkID, len(snaps))
+			for i, sn := range snaps {
+				roots[i] = sn.Root
+			}
+			u, err := client.ComputeUsage(cmd.Context(), t.store, roots)
 			if err != nil {
 				return err
 			}
@@ -274,7 +263,7 @@ func newStatsCmd(a *app) *cobra.Command {
 			fmt.Fprintf(w, "dedup ratio\t%.2fx\tlogical ÷ (unique data + trees), before compression\n", u.DedupRatio())
 			if dataset == "" {
 				// Disk usage covers the whole store, so only show it unfiltered.
-				n, disk, err := s.Usage()
+				n, disk, err := t.usage(cmd.Context())
 				if err != nil {
 					return err
 				}
@@ -287,9 +276,17 @@ func newStatsCmd(a *app) *cobra.Command {
 			return w.Flush()
 		},
 	}
-	cmd.Flags().StringVar(&store, "store", "", "store directory (default: data_dir from config)")
+	tf.register(cmd)
 	cmd.Flags().StringVar(&dataset, "dataset", "", "only count snapshots of this dataset")
 	return cmd
+}
+
+// rate formats bytes per second, e.g. "120.5 MiB".
+func rate(n int64, d time.Duration) string {
+	if d <= 0 {
+		return "-"
+	}
+	return humanBytes(int64(float64(n) / d.Seconds()))
 }
 
 // humanBytes formats n with binary units, e.g. "1.5 MiB".
